@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>AI 交通違規檢舉助手 v2（照片／影片）</title>
+  <title>AI 交通違規檢舉助手 v3（標記目標車）</title>
   <script src="https://cdn.jsdelivr.net/npm/exifr/dist/lite.umd.js"></script>
   <style>
     :root {
@@ -21,7 +21,7 @@
     h1 { font-size: 1.3rem; margin: 0 0 12px; text-align: center; }
     .card { background: var(--card); border-radius: 14px; padding: 16px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); }
     label { display: block; font-size: 0.9rem; font-weight: 600; margin-bottom: 6px; }
-    input[type="password"], textarea {
+    input[type="password"], input[type="text"], textarea {
       width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 0.95rem;
     }
     textarea { min-height: 165px; line-height: 1.5; resize: vertical; }
@@ -35,10 +35,29 @@
       border: 2px dashed #94a3b8; border-radius: 12px; padding: 22px 12px; text-align: center; cursor: pointer; background: #f1f5f9;
     }
     .upload-sub { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
-    #previewImg, #previewVideo {
+
+    /* 圖片預覽與紅框疊加層 */
+    .img-stage { text-align: center; margin-top: 12px; display: none; }
+    .img-wrapper { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
+    #previewImg {
+      display: block; max-width: 100%; max-height: 300px; width: auto; height: auto; border-radius: 8px;
+    }
+    #bboxOverlay {
+      position: absolute; display: none; border: 3px solid #ef4444; border-radius: 4px;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.85), 0 0 10px rgba(239,68,68,0.6);
+      pointer-events: none;
+    }
+    .bbox-label {
+      position: absolute; top: -22px; left: -3px; background: #ef4444; color: #fff;
+      font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px 4px 4px 0;
+      white-space: nowrap; line-height: 1.3;
+    }
+
+    #previewVideo {
       width: 100%; max-height: 260px; border-radius: 8px; margin-top: 12px; display: none; object-fit: contain; background: #000;
     }
     .meta-info { font-size: 0.85rem; color: var(--muted); margin-top: 10px; line-height: 1.5; }
+    .hint-group { margin-top: 12px; }
     .status { font-size: 0.9rem; color: var(--primary); text-align: center; margin: 10px 0 0; font-weight: 500; }
 
     /* 送出前確認區塊 */
@@ -69,7 +88,7 @@
 </head>
 <body>
 
-  <h1>🚦 AI 交通違規檢舉助手 v2</h1>
+  <h1>🚦 AI 交通違規檢舉助手 v3</h1>
 
   <div class="card">
     <label for="apiKey">Gemini API Key（僅存於本機瀏覽器）</label>
@@ -83,10 +102,21 @@
       <input type="file" id="fileInput" accept="image/*,video/*" style="display:none">
     </div>
 
-    <img id="previewImg" alt="照片預覽">
+    <div class="img-stage" id="imgStage">
+      <div class="img-wrapper">
+        <img id="previewImg" alt="照片預覽">
+        <div id="bboxOverlay"><span class="bbox-label">違規目標</span></div>
+      </div>
+    </div>
     <video id="previewVideo" controls playsinline></video>
 
     <div id="metaInfo" class="meta-info"></div>
+
+    <div class="hint-group">
+      <label for="targetHint">指定目標車輛（選填，畫面多台車時建議填寫）</label>
+      <input type="text" id="targetHint" placeholder="例如：右前方白色休旅車、左邊黑色機車">
+    </div>
+
     <button id="analyzeBtn" class="btn" style="margin-top: 12px;" disabled>開始 AI 違規確認與判讀</button>
     <div id="status" class="status"></div>
   </div>
@@ -98,10 +128,11 @@
       <span id="confidenceTag" class="confidence-tag"></span>
     </div>
     <ul class="check-list">
+      <li><span class="check-label">目標車輛：</span><strong id="vVehicle">-</strong></li>
+      <li><span class="check-label">辨識車牌：</span><strong id="vPlate">-</strong></li>
       <li><span class="check-label">違規項目：</span><strong id="vType">-</strong></li>
       <li><span class="check-label">對應法條：</span><span id="vLaw">-</span></li>
       <li><span class="check-label">關鍵時間：</span><span id="vTime">-</span></li>
-      <li><span class="check-label">辨識車牌：</span><strong id="vPlate">-</strong></li>
     </ul>
     <div class="risk-box" id="vRisk"></div>
   </div>
@@ -127,19 +158,23 @@
   <script>
     const apiKeyInput = document.getElementById('apiKey');
     const fileInput = document.getElementById('fileInput');
+    const imgStage = document.getElementById('imgStage');
     const previewImg = document.getElementById('previewImg');
+    const bboxOverlay = document.getElementById('bboxOverlay');
     const previewVideo = document.getElementById('previewVideo');
     const metaInfo = document.getElementById('metaInfo');
+    const targetHintInput = document.getElementById('targetHint');
     const analyzeBtn = document.getElementById('analyzeBtn');
     const statusEl = document.getElementById('status');
 
     const checkCard = document.getElementById('checkCard');
     const verdictBadge = document.getElementById('verdictBadge');
     const confidenceTag = document.getElementById('confidenceTag');
+    const vVehicle = document.getElementById('vVehicle');
+    const vPlate = document.getElementById('vPlate');
     const vType = document.getElementById('vType');
     const vLaw = document.getElementById('vLaw');
     const vTime = document.getElementById('vTime');
-    const vPlate = document.getElementById('vPlate');
     const vRisk = document.getElementById('vRisk');
 
     const resultCard = document.getElementById('resultCard');
@@ -167,7 +202,8 @@
       compressedBase64 = '';
       checkCard.style.display = 'none';
       resultCard.style.display = 'none';
-      previewImg.style.display = 'none';
+      imgStage.style.display = 'none';
+      bboxOverlay.style.display = 'none';
       previewVideo.style.display = 'none';
       analyzeBtn.disabled = true;
 
@@ -195,7 +231,7 @@
       } else if (file.type.startsWith('image/')) {
         mediaMode = 'image';
         previewImg.src = objectUrl;
-        previewImg.style.display = 'block';
+        imgStage.style.display = 'block';
         statusEl.textContent = '正在讀取照片資訊與壓縮...';
         photoTime = '未偵測到';
         photoAddress = '未偵測到 GPS';
@@ -310,6 +346,24 @@
       return { fileUri: fileInfo.uri, mimeType: fileInfo.mimeType || mimeType, fileName: fileInfo.name };
     }
 
+    // 在照片上繪製紅框（座標為 Gemini 標準 0~1000 的 [ymin, xmin, ymax, xmax]）
+    function renderBoundingBox(box) {
+      if (mediaMode !== 'image' || !Array.isArray(box) || box.length !== 4) {
+        bboxOverlay.style.display = 'none';
+        return;
+      }
+      const [ymin, xmin, ymax, xmax] = box.map(Number);
+      if ([ymin, xmin, ymax, xmax].some(isNaN) || ymax <= ymin || xmax <= xmin) {
+        bboxOverlay.style.display = 'none';
+        return;
+      }
+      bboxOverlay.style.top = (ymin / 10) + '%';
+      bboxOverlay.style.left = (xmin / 10) + '%';
+      bboxOverlay.style.height = ((ymax - ymin) / 10) + '%';
+      bboxOverlay.style.width = ((xmax - xmin) / 10) + '%';
+      bboxOverlay.style.display = 'block';
+    }
+
     // 呼叫 Gemini API 進行送出前違規確認
     analyzeBtn.addEventListener('click', async () => {
       const apiKey = apiKeyInput.value.trim();
@@ -319,6 +373,7 @@
       analyzeBtn.disabled = true;
       checkCard.style.display = 'none';
       resultCard.style.display = 'none';
+      bboxOverlay.style.display = 'none';
 
       let uploadedFileName = null;
 
@@ -326,7 +381,7 @@
         let mediaPart = null;
 
         if (mediaMode === 'image') {
-          statusEl.textContent = '🤖 AI 正在判讀照片違規項目...';
+          statusEl.textContent = '🤖 AI 正在判讀照片違規與定位目標車...';
           mediaPart = { inline_data: { mime_type: 'image/jpeg', data: compressedBase64 } };
         } else {
           const mimeType = selectedFile.type || 'video/mp4';
@@ -342,13 +397,21 @@
           }
         }
 
+        const userHint = targetHintInput.value.trim();
+        const hintInstruction = userHint
+          ? `使用者特別指定要觀察的目標車輛：「${userHint}」，請優先針對此車輛進行違規判讀與位置框選。`
+          : '若畫面中有多台車，請主動鎖定最明顯違規的那一台車，並清楚描述其外觀與位置。';
+
         const prompt = `你是台灣交通法規與檢舉實務專家。
 參考資訊：檔案時間「${photoTime}」，地點「${photoAddress}」（若畫面中有行車紀錄器時間戳記或路牌，請優先以畫面內容為準）。
+${hintInstruction}
 
 請仔細檢視這份影像（照片或影片），依台灣現行《道路交通管理處罰條例》第7條之1「民眾可檢舉正面表列」（注意：2024年6月修法後，騎機車手持手機、抽菸、一般紅黃線臨停等微罪已取消民眾檢舉）進行送出前把關，並嚴格回傳以下 JSON 格式：
 {
   "can_report": "可檢舉" 或 "不可檢舉（微罪／非正面表列）" 或 "證據不足／不確定",
   "confidence": "高" 或 "中" 或 "低",
+  "vehicle_description": "明確描述你判讀的目標車輛特徵：顏色、車種、在畫面中的位置與動態（例如：畫面右前方、從外側車道切入的白色休旅車）",
+  "box_2d": 若為靜態照片且能定位違規車輛，請回傳該車輛的 2D 座標陣列 [ymin, xmin, ymax, xmax]（數值範圍 0 到 1000）；若為影片或無明顯目標請回傳 null,
   "violation_type": "明確的違規項目名稱（若有多項請列出最主要的一項，無違規則填無明顯違規）",
   "law_article": "對應的《道路交通管理處罰條例》條項款（如第48條第1項第2款）",
   "key_timestamps": "影片請標出違規發生的關鍵秒數與動作（如 00:04 未打方向燈跨越雙白線）；照片請填靜態照片",
@@ -369,10 +432,15 @@
         const data = await res.json();
         if (data.error) throw new Error(data.error.message);
 
-        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+        let rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
         if (!rawText) throw new Error('無法取得 AI 回覆，請重試。');
 
+        // 清除可能存在的 Markdown 標記
+        rawText = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
         const parsed = JSON.parse(rawText);
+
+        // 若為照片，繪製紅框標示目標車輛
+        renderBoundingBox(parsed.box_2d);
 
         // 渲染送出前確認卡片
         verdictBadge.textContent = parsed.can_report || '判讀完成';
@@ -381,23 +449,25 @@
           (parsed.can_report || '').includes('不可檢舉') ? 'badge-err' : 'badge-warn'
         );
         confidenceTag.textContent = `判讀信心度：${parsed.confidence || '-'}`;
+        vVehicle.textContent = parsed.vehicle_description || '未提供車輛特徵';
+        vPlate.textContent = parsed.plate_number || '無法辨識';
         vType.textContent = parsed.violation_type || '-';
         vLaw.textContent = parsed.law_article || '-';
         vTime.textContent = parsed.key_timestamps || '-';
-        vPlate.textContent = parsed.plate_number || '無法辨識';
         vRisk.textContent = `⚠️ 送出前提醒：${parsed.risk_warning || '請人工再次確認車牌與時間戳記。'}`;
         checkCard.style.display = 'block';
 
         // 渲染可複製表單文字
         resultText.value = (parsed.report_text || '').trim();
         resultCard.style.display = 'block';
-        statusEl.textContent = '✅ 分析完成！請先檢視下方「送出前確認」結果。';
+        statusEl.textContent = mediaMode === 'image' && parsed.box_2d
+          ? '✅ 分析完成！已於上方照片用紅框標出目標車輛。'
+          : '✅ 分析完成！請核對下方「目標車輛」與判讀結果。';
 
       } catch (err) {
         statusEl.textContent = '❌ 發生錯誤：' + err.message;
       } finally {
         analyzeBtn.disabled = false;
-        // 清理已上傳至 Gemini File API 的暫存影片
         if (uploadedFileName) {
           fetch(`https://generativelanguage.googleapis.com/v1beta/${uploadedFileName}?key=${apiKey}`, { method: 'DELETE' }).catch(() => {});
         }
